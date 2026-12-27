@@ -81,7 +81,12 @@ proc resolve_ip_vlnv {vlnv_base {validated_version ""}} {
 
 # NEORV32 CPU and infrastructure
 variable neorv32_cpu "NEORV32_RISC_V"
-variable sitime_300_mhz "SiTime_300MHz"
+# Clocking: board clock buffers, one clocking wizard (PLL) per output frequency
+variable sys_clk_ibufds "Sys_Clk_IBUFDS"
+variable sys_clk_bufg "Sys_Clk_BUFG"
+variable cpu_clk_wiz "Clk_Wiz_125MHz"
+variable ref_clk_wiz "Clk_Wiz_300MHz"
+variable clocks_locked "Clocks_Locked"
 variable cpu_sys_reset "CPU_Reset"
 variable neorv32_cpu_input_reset "NEORV32_CPU_Input_Reset_Inv"
 variable axi_cpu_interconnect "AXI_CPU_Interconnect"
@@ -94,10 +99,10 @@ variable qpsk_snapshot_bram "QPSK_Snapshot_BRAM"
 variable axi_ad9361 "axi_ad9361"
 variable axi_ad9361_adapter "axi_ad9361_adapter"
 
-# AXI-Lite to Streaming adapter bridge (150 MHz domain)
+# AXI-Lite to Streaming adapter bridge (125 MHz domain)
 variable axi_streaming_adapter "axi_streaming_adapter"
 
-# AXI-Stream CDC FIFOs (150 MHz <-> l_clk)
+# AXI-Stream CDC FIFOs (125 MHz <-> l_clk)
 variable ad9361_cdc_tx_streaming_fifo "ad9361_cdc_tx_streaming_fifo"
 variable ad9361_cdc_rx_streaming_fifo "ad9361_cdc_rx_streaming_fifo"
 
@@ -131,7 +136,8 @@ proc check_board_files {} {
 proc build_all {} {
     # Import global variables
     global project_name part project_dir top_level_bd_name
-    global neorv32_cpu sitime_300_mhz cpu_sys_reset neorv32_cpu_input_reset axi_cpu_interconnect
+    global sys_clk_ibufds sys_clk_bufg cpu_clk_wiz ref_clk_wiz clocks_locked
+    global neorv32_cpu cpu_sys_reset neorv32_cpu_input_reset axi_cpu_interconnect
     global axi_bram_controller qpsk_snapshot_bram
     global axi_ad9361 axi_ad9361_adapter
     global axi_streaming_adapter
@@ -303,7 +309,7 @@ proc build_all {} {
 
     # Configure NEORV32 for AXAU15 / FMCOMMS2 application
     set_property -dict [list \
-        CONFIG.CLOCK_FREQUENCY {150000000} \
+        CONFIG.CLOCK_FREQUENCY {125000000} \
         CONFIG.BOOT_MODE_SELECT {2} \
         CONFIG.IMEM_EN {true} \
         CONFIG.IMEM_SIZE {131072} \
@@ -329,57 +335,63 @@ proc build_all {} {
 
     puts "INFO: NEORV32 configured (RV32IMC, 128KB IMEM, 16KB DMEM)"
 
-    # Add board clock input and MMCM.
-    # AXAU15: 200 MHz LVDS sysclk on T24/U24 (BANK65 MRCC), generated from
-    # SiTime SiT9121AI on the core board. MMCM produces clk_out1=150 MHz
-    # (AXI domain) and clk_out2=300 MHz (axi_ad9361 IODELAY refclk).
-    # Block-design cell renamed from AU15P's "ECS_Clock_300MHz" to
-    # "SiTime_300MHz" reflecting the 200 MHz SiTime SiT9121AI input.
-    create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:clk_wiz 6.0] $sitime_300_mhz
-    set_property -dict [list \
-        CONFIG.AUTO_PRIMITIVE {PLL} \
-        CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {150.000} \
-        CONFIG.CLKOUT2_REQUESTED_OUT_FREQ {300.000} \
-        CONFIG.CLKOUT2_USED {true} \
-        CONFIG.CLKOUT2_DRIVES {BUFGCE} \
-        CONFIG.CLKOUT3_DRIVES {Buffer} \
-        CONFIG.CLKOUT4_DRIVES {Buffer} \
-        CONFIG.CLKOUT5_DRIVES {Buffer} \
-        CONFIG.CLKOUT6_DRIVES {Buffer} \
-        CONFIG.CLKOUT7_DRIVES {Buffer} \
-        CONFIG.FEEDBACK_SOURCE {FDBK_AUTO} \
-        CONFIG.NUM_OUT_CLKS {2} \
-        CONFIG.OPTIMIZE_CLOCKING_STRUCTURE_EN {true} \
-        CONFIG.PRIMITIVE {Auto} \
-        CONFIG.PRIM_SOURCE {Differential_clock_capable_pin} \
-        CONFIG.RESET_BOARD_INTERFACE {Custom} \
-        CONFIG.RESET_PORT {resetn} \
-        CONFIG.RESET_TYPE {ACTIVE_LOW} \
-        CONFIG.USE_LOCKED {true} \
-        CONFIG.USE_RESET {true} \
-    ] [get_bd_cells $sitime_300_mhz]
+    # Clocking. 125 and 300 MHz share no PLL VCO rate except 1500 MHz, the limit of
+    # the PLL, so each has its own clocking wizard. Both solve exactly from 200 MHz
+    # with no divider overrides:
+    #   board clock (200 MHz) -> IBUFDS -> BUFG -+-> $cpu_clk_wiz: clk_out1 125 MHz
+    #                                            +-> $ref_clk_wiz: clk_out1 300 MHz, always on
+    #                                                              clk_out2 300 MHz, gated (CE)
+    foreach {buf_cell buf_type} [list $sys_clk_ibufds IBUFDS $sys_clk_bufg BUFG] {
+        create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:util_ds_buf 2.2] $buf_cell
+        set_property CONFIG.C_BUF_TYPE $buf_type [get_bd_cells $buf_cell]
+    }
+    connect_bd_net [get_bd_pins $sys_clk_ibufds/IBUF_OUT] [get_bd_pins $sys_clk_bufg/BUFG_I]
 
-    # Configure 200 MHz LVDS sysclk input.
-    # Note: MMCM resetn is tied internally to 1'b1 instead of being exported
-    # to a push-button. Per UG572, the MMCM does not need an explicit reset
-    # to function — it starts locking as soon as the input clock is valid.
-    # AU15P's PB3 was wired to system_resetn but was never used in practice;
-    # AXAU15 drops the pin entirely. Power-cycle remains the recovery path.
-    startgroup
-        make_bd_intf_pins_external  [get_bd_intf_pins $sitime_300_mhz/CLK_IN1_D]
-        set_property name sys_clk_in [get_bd_intf_ports CLK_IN1_D_0]
-        set_property CONFIG.FREQ_HZ 200000000 [get_bd_intf_ports /sys_clk_in]
+    foreach wiz [list $cpu_clk_wiz $ref_clk_wiz] {
+        create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:clk_wiz 6.0] $wiz
         set_property -dict [list \
-            CONFIG.CLKIN1_JITTER_PS {50.0} \
-            CONFIG.MMCM_CLKIN1_PERIOD {5.000} \
+            CONFIG.PRIMITIVE {Auto} \
+            CONFIG.AUTO_PRIMITIVE {PLL} \
+            CONFIG.OPTIMIZE_CLOCKING_STRUCTURE_EN {true} \
+            CONFIG.PRIM_SOURCE {No_buffer} \
             CONFIG.PRIM_IN_FREQ {200.000} \
-        ] [get_bd_cells $sitime_300_mhz]
+            CONFIG.CLKIN1_JITTER_PS {50.0} \
+            CONFIG.USE_LOCKED {true} \
+            CONFIG.USE_RESET {true} \
+            CONFIG.RESET_TYPE {ACTIVE_LOW} \
+            CONFIG.RESET_PORT {resetn} \
+        ] [get_bd_cells $wiz]
+    }
+    set_property CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {125.000} [get_bd_cells $cpu_clk_wiz]
+    set_property -dict [list \
+        CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {300.000} \
+        CONFIG.CLKOUT2_USED {true} \
+        CONFIG.CLKOUT2_REQUESTED_OUT_FREQ {300.000} \
+        CONFIG.CLKOUT2_DRIVES {BUFGCE} \
+    ] [get_bd_cells $ref_clk_wiz]
+    connect_bd_net [get_bd_pins $sys_clk_bufg/BUFG_O] [get_bd_pins $cpu_clk_wiz/clk_in1] [get_bd_pins $ref_clk_wiz/clk_in1]
+
+    # Reset is released only when both PLLs have locked
+    create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:util_vector_logic 2.0] $clocks_locked
+    set_property -dict [list CONFIG.C_OPERATION {and} CONFIG.C_SIZE {1}] [get_bd_cells $clocks_locked]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/locked] [get_bd_pins $clocks_locked/Op1]
+    connect_bd_net [get_bd_pins $ref_clk_wiz/locked] [get_bd_pins $clocks_locked/Op2]
+
+    # 200 MHz LVDS sysclk on T24/U24 (BANK65 MRCC), from the SiTime SiT9121AI on the
+    # core board. Its create_clock is in system_constr.xdc, on the package pin, so
+    # that both PLLs' output clocks derive from that one clock.
+    startgroup
+        make_bd_intf_pins_external  [get_bd_intf_pins $sys_clk_ibufds/CLK_IN_D]
+        set_property name sys_clk_in [get_bd_intf_ports CLK_IN_D_0]
+        set_property CONFIG.FREQ_HZ 200000000 [get_bd_intf_ports /sys_clk_in]
     endgroup
 
-    # Tie MMCM resetn high internally (no external system_resetn port).
+    # The PLL resets are tied inactive instead of exported to a push-button: they
+    # start locking as soon as the input clock is valid (UG572). Power-cycle is the
+    # recovery path.
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:xlconstant 1.1] system_resetn_tieoff
     set_property -dict [list CONFIG.CONST_VAL {1} CONFIG.CONST_WIDTH {1}] [get_bd_cells system_resetn_tieoff]
-    connect_bd_net [get_bd_pins system_resetn_tieoff/dout] [get_bd_pins $sitime_300_mhz/resetn]
+    connect_bd_net [get_bd_pins system_resetn_tieoff/dout] [get_bd_pins $cpu_clk_wiz/resetn] [get_bd_pins $ref_clk_wiz/resetn]
 
     # Create reset and clocking
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:proc_sys_reset 5.0] $cpu_sys_reset
@@ -395,13 +407,14 @@ proc build_all {} {
     # Power-Down Control (Tier 1) -- pwr_dn = gpio_o[8]
     #
     # Software-activated low-power lever (1 = powered down). Derived nets:
-    #   pwr_dn_inv (NOT)          -> SiTime_300MHz/clk_out2_ce : stop 300 MHz
-    #                                IODELAY refclk via BUFGCE (B.2)
+    #   pwr_dn_delay_sync -> 300 MHz wizard clk_out2_ce : stop the 300 MHz IODELAY
+    #                                refclk (B.2)
+    #   pwr_dn_inv (NOT)          -> pwr_dn_aresetn_gate
     #   pwr_dn_aresetn_gate (AND) -> axi_ad9361 s_axi_aresetn + TX CDC FIFO
     #                                s_axis_aresetn : reset-hold (B.3 ::3a/3b)
     #   xpm_cdc_single (below, B.4) -> util_ad9361_lclk_reset/aux_reset_in
     # Created here (after NEORV32 + CPU_Reset) so the later reset re-points
-    # and the clk_out2_ce net can reference these cells.
+    # and the refclk gate can reference these cells.
     # See plans/prepare-the-plan-to-shiny-taco.md, Part B.
     ###########################################################################
 
@@ -415,15 +428,35 @@ proc build_all {} {
     set_property -dict [list CONFIG.C_OPERATION {not} CONFIG.C_SIZE {1}] [get_bd_cells pwr_dn_inv]
     connect_bd_net [get_bd_pins gpio_pwr_dn_slice/Dout] [get_bd_pins pwr_dn_inv/Op1]
 
-    # aresetn_gated = peripheral_aresetn AND pwr_dn_n (active-low, 150 MHz domain)
+    # aresetn_gated = peripheral_aresetn AND pwr_dn_n (active-low, 125 MHz domain)
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:util_vector_logic 2.0] pwr_dn_aresetn_gate
     set_property -dict [list CONFIG.C_OPERATION {and} CONFIG.C_SIZE {1}] [get_bd_cells pwr_dn_aresetn_gate]
     connect_bd_net [get_bd_pins $cpu_sys_reset/peripheral_aresetn] [get_bd_pins pwr_dn_aresetn_gate/Op1]
     connect_bd_net [get_bd_pins pwr_dn_inv/Res] [get_bd_pins pwr_dn_aresetn_gate/Op2]
 
-    # B.2 net: gate the 300 MHz IODELAY refclk. CLKOUT2_DRIVES={BUFGCE} (set in
-    # the clk_wiz config above) exposes clk_out2_ce; CE = pwr_dn_n (run when up).
-    connect_bd_net [get_bd_pins pwr_dn_inv/Res] [get_bd_pins $sitime_300_mhz/clk_out2_ce]
+    # Gate the 300 MHz IODELAY refclk. pwr_dn is launched on the 125 MHz clock, whose
+    # edges have no usable relation to the 300 MHz ones, so it is synchronized before
+    # it drives the BUFGCE. The synchronizer runs on the wizard's always-on output:
+    # on the gated clock it could not switch that clock back on. It powers up at 0,
+    # so the refclk runs out of configuration. CE needs no alignment with the resets:
+    # on wake, delay_rst is released by a later firmware register write, through logic
+    # clocked by the gated clock itself.
+    create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:xpm_cdc_gen 1.0] pwr_dn_delay_sync
+    set_property -dict [list \
+        CONFIG.CDC_TYPE {xpm_cdc_single} \
+        CONFIG.WIDTH {1} \
+        CONFIG.DEST_SYNC_FF {4} \
+        CONFIG.SRC_INPUT_REG {false} \
+        CONFIG.INIT_SYNC_FF {true} \
+    ] [get_bd_cells pwr_dn_delay_sync]
+    connect_bd_net [get_bd_pins gpio_pwr_dn_slice/Dout] [get_bd_pins pwr_dn_delay_sync/src_in]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins pwr_dn_delay_sync/src_clk]
+    connect_bd_net [get_bd_pins $ref_clk_wiz/clk_out1] [get_bd_pins pwr_dn_delay_sync/dest_clk]
+
+    create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:util_vector_logic 2.0] pwr_dn_delay_inv
+    set_property -dict [list CONFIG.C_OPERATION {not} CONFIG.C_SIZE {1}] [get_bd_cells pwr_dn_delay_inv]
+    connect_bd_net [get_bd_pins pwr_dn_delay_sync/dest_out] [get_bd_pins pwr_dn_delay_inv/Op1]
+    connect_bd_net [get_bd_pins pwr_dn_delay_inv/Res] [get_bd_pins $ref_clk_wiz/clk_out2_ce]
 
     # Create the external UART signals
     startgroup
@@ -544,15 +577,15 @@ proc build_all {} {
     set_property -dict [list CONFIG.CONST_VAL {0} CONFIG.CONST_WIDTH {1}] [get_bd_cells tdd_sync_const]
     connect_bd_net [get_bd_pins tdd_sync_const/dout] [get_bd_pins $axi_ad9361/tdd_sync]
 
-    # Connect delay_clk for IODELAY calibration (300 MHz from clk_out2)
-    connect_bd_net [get_bd_pins $axi_ad9361/delay_clk] [get_bd_pins $sitime_300_mhz/clk_out2]
+    # Connect delay_clk for IODELAY calibration (300 MHz, gated by pwr_dn)
+    connect_bd_net [get_bd_pins $axi_ad9361/delay_clk] [get_bd_pins $ref_clk_wiz/clk_out2]
 
     # Connect l_clk to itself (AD9361 uses recovered clock internally)
     connect_bd_net [get_bd_pins $axi_ad9361/l_clk] [get_bd_pins $axi_ad9361/clk]
 
     # Connect AXI clock and reset
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1] [get_bd_pins $axi_ad9361/s_axi_aclk]
-    # B.3 ::3a: hold axi_ad9361's up/register (150 MHz) domain in reset during
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins $axi_ad9361/s_axi_aclk]
+    # B.3 ::3a: hold axi_ad9361's up/register (125 MHz) domain in reset during
     # power-down. Releasing aresetn_gated on wake re-pulses the IP-internal
     # delay_rst (UG571 IDELAYCTRL-after-REFCLK-interruption reset). Was driven
     # directly by $cpu_sys_reset/peripheral_aresetn.
@@ -623,7 +656,7 @@ proc build_all {} {
 
     # B.4 ::4: hold the l_clk-domain reset (HLS adapter ap_rst_n + RX CDC FIFO
     # s_axis_aresetn, both already driven by this proc_sys_reset) during
-    # power-down. pwr_dn lives in the clk_out1 (150 MHz) domain; aux_reset_in is
+    # power-down. pwr_dn lives in the clk_out1 (125 MHz) domain; aux_reset_in is
     # sampled in the l_clk domain -- the ONLY new project-authored CDC. Carry it
     # through a self-constrained xpm_cdc_single so the top-level XDC is untouched
     # and no new inter-clock timed endpoints appear (see plan B.4).
@@ -636,10 +669,10 @@ proc build_all {} {
         CONFIG.SRC_INPUT_REG {false} \
     ] [get_bd_cells pwr_dn_lclk_sync]
     connect_bd_net [get_bd_pins gpio_pwr_dn_slice/Dout] [get_bd_pins pwr_dn_lclk_sync/src_in]
-    # src_clk: the source (gpio_o flop) is in the clk_out1 (150 MHz) domain.
+    # src_clk: the source (gpio_o flop) is in the clk_out1 (125 MHz) domain.
     # xpm_cdc_single keeps a src_clk pin even with SRC_INPUT_REG=false; BD
     # validation requires it driven by a real clock.
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1] [get_bd_pins pwr_dn_lclk_sync/src_clk]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins pwr_dn_lclk_sync/src_clk]
     connect_bd_net [get_bd_pins $axi_ad9361/l_clk]      [get_bd_pins pwr_dn_lclk_sync/dest_clk]
     connect_bd_net [get_bd_pins pwr_dn_lclk_sync/dest_out] [get_bd_pins $util_ad9361_lclk_reset/aux_reset_in]
 
@@ -710,24 +743,24 @@ proc build_all {} {
     ###########################################################################
     # AXI-Lite to Streaming Adapter (HLS IP)
     # Bridges CPU AXI-Lite to the AD9361 adapter's AXI-Stream and ap_none
-    # control/status interfaces.  Runs in the 150 MHz AXI clock domain.
+    # control/status interfaces.  Runs in the 125 MHz AXI clock domain.
     ###########################################################################
 
     puts "INFO: Instantiating AXI-Lite to Streaming Adapter..."
 
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv user:hls:axi_lite_to_streaming_adapter 1.0] $axi_streaming_adapter
 
-    # Connect adapter clock and reset (150 MHz AXI domain)
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1] [get_bd_pins $axi_streaming_adapter/ap_clk]
+    # Connect adapter clock and reset (125 MHz AXI domain)
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins $axi_streaming_adapter/ap_clk]
     connect_bd_net [get_bd_pins $cpu_sys_reset/peripheral_aresetn] [get_bd_pins $axi_streaming_adapter/ap_rst_n]
 
     ###########################################################################
-    # AXI-Stream CDC FIFOs (150 MHz <-> l_clk)
+    # AXI-Stream CDC FIFOs (125 MHz <-> l_clk)
     ###########################################################################
 
     puts "INFO: Instantiating AXI-Stream CDC FIFOs..."
 
-    # TX CDC FIFO: axi_streaming_adapter (150 MHz) -> ad9361_adapter (l_clk)
+    # TX CDC FIFO: axi_streaming_adapter (125 MHz) -> ad9361_adapter (l_clk)
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:axis_data_fifo 2.0] $ad9361_cdc_tx_streaming_fifo
     set_property -dict [list CONFIG.HAS_TLAST.VALUE_SRC USER] [get_bd_cells $ad9361_cdc_tx_streaming_fifo]
     set_property -dict [list \
@@ -737,8 +770,8 @@ proc build_all {} {
     ] [get_bd_cells $ad9361_cdc_tx_streaming_fifo]
 
     # TX FIFO clocks and resets
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1]             [get_bd_pins $ad9361_cdc_tx_streaming_fifo/s_axis_aclk]
-    # B.3 ::3b: hold the TX CDC FIFO (its only reset port; write/150 side, the
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1]             [get_bd_pins $ad9361_cdc_tx_streaming_fifo/s_axis_aclk]
+    # B.3 ::3b: hold the TX CDC FIFO (its only reset port; write/125 side, the
     # IP synchronizes it to the l_clk read side) during power-down so it flushes
     # empty. Was driven directly by $cpu_sys_reset/peripheral_aresetn.
     connect_bd_net [get_bd_pins pwr_dn_aresetn_gate/Res] [get_bd_pins $ad9361_cdc_tx_streaming_fifo/s_axis_aresetn]
@@ -748,9 +781,10 @@ proc build_all {} {
     connect_bd_intf_net [get_bd_intf_pins $axi_streaming_adapter/tx_stream]      [get_bd_intf_pins $ad9361_cdc_tx_streaming_fifo/S_AXIS]
     connect_bd_intf_net [get_bd_intf_pins $ad9361_cdc_tx_streaming_fifo/M_AXIS]  [get_bd_intf_pins $axi_ad9361_adapter/tx_stream]
 
-    # RX CDC FIFO: ad9361_adapter (l_clk) -> axi_streaming_adapter (150 MHz)
-    # ap_clk (150 MHz) is intentionally faster than l_clk (max 125 MHz) so the
-    # RX FIFO drains faster than the AD9361 fills it — prevents overflow.
+    # RX CDC FIFO: ad9361_adapter (l_clk) -> axi_streaming_adapter (125 MHz)
+    # ap_clk (125 MHz, matching the mpf300 and ti375 builds so their power can be
+    # compared) must not be slower than l_clk, or the RX FIFO overflows. l_clk is
+    # 61.44 MHz in this design; its 8 ns constraint is only a timing ceiling.
     create_bd_cell -type ip -vlnv [resolve_ip_vlnv xilinx.com:ip:axis_data_fifo 2.0] $ad9361_cdc_rx_streaming_fifo
     set_property -dict [list CONFIG.HAS_TLAST.VALUE_SRC USER] [get_bd_cells $ad9361_cdc_rx_streaming_fifo]
     set_property -dict [list \
@@ -762,7 +796,7 @@ proc build_all {} {
     # RX FIFO clocks and resets
     connect_bd_net [get_bd_pins $axi_ad9361/l_clk]                          [get_bd_pins $ad9361_cdc_rx_streaming_fifo/s_axis_aclk]
     connect_bd_net [get_bd_pins $util_ad9361_lclk_reset/peripheral_aresetn] [get_bd_pins $ad9361_cdc_rx_streaming_fifo/s_axis_aresetn]
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1]               [get_bd_pins $ad9361_cdc_rx_streaming_fifo/m_axis_aclk]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1]               [get_bd_pins $ad9361_cdc_rx_streaming_fifo/m_axis_aclk]
 
     # RX FIFO data path: ad9361_adapter -> FIFO -> streaming adapter
     connect_bd_intf_net [get_bd_intf_pins $axi_ad9361_adapter/rx_stream]          [get_bd_intf_pins $ad9361_cdc_rx_streaming_fifo/S_AXIS]
@@ -777,21 +811,21 @@ proc build_all {} {
     # Connect critical async resets and clocks.
     # proc_sys_reset/ext_reset_in is the async external reset input. Default
     # polarity is active-low (C_EXT_RESET_HIGH=0 unset), so '1 = not asserted.
-    # Share the same constant-1 net used for the MMCM resetn tie-off; both
+    # Share the same constant-1 net used for the PLL resetn tie-off; both
     # are async, both want permanent deassert. Reset of the AXI subsystem on
-    # startup is then driven entirely by dcm_locked going high after MMCM
-    # acquires lock (per PG164 — ext_reset_in being permanently deasserted
+    # startup is then driven entirely by dcm_locked going high once both
+    # PLLs have locked (per PG164 — ext_reset_in being permanently deasserted
     # is a valid mode when locked-gated startup is sufficient).
     connect_bd_net [get_bd_pins system_resetn_tieoff/dout] [get_bd_pins $cpu_sys_reset/ext_reset_in]
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1] [get_bd_pins $cpu_sys_reset/slowest_sync_clk]
-    connect_bd_net [get_bd_pins $sitime_300_mhz/locked] [get_bd_pins $cpu_sys_reset/dcm_locked]
-    connect_bd_net [get_bd_pins $sitime_300_mhz/clk_out1] [get_bd_pins $neorv32_cpu/clk]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins $cpu_sys_reset/slowest_sync_clk]
+    connect_bd_net [get_bd_pins $clocks_locked/Res] [get_bd_pins $cpu_sys_reset/dcm_locked]
+    connect_bd_net [get_bd_pins $cpu_clk_wiz/clk_out1] [get_bd_pins $neorv32_cpu/clk]
     connect_bd_net [get_bd_pins $cpu_sys_reset/mb_reset] [get_bd_pins $neorv32_cpu_input_reset/Op1]
     connect_bd_net [get_bd_pins $neorv32_cpu_input_reset/Res] [get_bd_pins $neorv32_cpu/resetn]
-    connect_bd_net [get_bd_pins $axi_cpu_interconnect/aclk] [get_bd_pins $sitime_300_mhz/clk_out1]
+    connect_bd_net [get_bd_pins $axi_cpu_interconnect/aclk] [get_bd_pins $cpu_clk_wiz/clk_out1]
     connect_bd_net [get_bd_pins $axi_cpu_interconnect/aresetn] [get_bd_pins $cpu_sys_reset/peripheral_aresetn]
     connect_bd_net [get_bd_pins $axi_bram_controller/s_axi_aresetn] [get_bd_pins $cpu_sys_reset/peripheral_aresetn]
-    connect_bd_net [get_bd_pins $axi_bram_controller/s_axi_aclk] [get_bd_pins $sitime_300_mhz/clk_out1]
+    connect_bd_net [get_bd_pins $axi_bram_controller/s_axi_aclk] [get_bd_pins $cpu_clk_wiz/clk_out1]
 
     # Connect internal AXI signals and BRAM memory signals
     connect_bd_intf_net [get_bd_intf_pins $neorv32_cpu/m_axi] [get_bd_intf_pins $axi_cpu_interconnect/S00_AXI]
@@ -830,6 +864,19 @@ proc build_all {} {
     ###########################################################################
 
     validate_bd_design
+
+    # The CPU clock must really be what NEORV32 is told it is (UART baud, delays,
+    # l_clk_hz) and what the mpf300 runs at (power comparison).
+    set cpu_clk_hz [get_property CONFIG.FREQ_HZ [get_bd_pins $cpu_clk_wiz/clk_out1]]
+    if {$cpu_clk_hz != [get_property CONFIG.CLOCK_FREQUENCY [get_bd_cells $neorv32_cpu]]} {
+        error "clk_out1 is $cpu_clk_hz Hz, not the NEORV32 CLOCK_FREQUENCY"
+    }
+    puts "INFO: CPU/AXI clock is $cpu_clk_hz Hz"
+    foreach p {clk_out1 clk_out2} {
+        set ref_clk_hz [get_property CONFIG.FREQ_HZ [get_bd_pins $ref_clk_wiz/$p]]
+        if {$ref_clk_hz != 300000000} { error "$ref_clk_wiz/$p is $ref_clk_hz Hz, not 300 MHz" }
+    }
+    puts "INFO: IDELAY reference clock is $ref_clk_hz Hz"
     save_bd_design
     set_property target_language Verilog [current_project]
     make_wrapper -files [get_files $project_dir/$project_name.srcs/$synth_sources_name/bd/$top_level_bd_name/$top_level_bd_name.bd] -top

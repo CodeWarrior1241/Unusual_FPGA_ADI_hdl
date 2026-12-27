@@ -194,9 +194,9 @@ set_property -dict {PACKAGE_PIN A13 IOSTANDARD LVCMOS33} [get_ports sys_uart_tx]
 #   Coupling     : AC-coupled via C86, C88 (0.1uF/25V) — DC-blocked
 #   FPGA receiver: T24/U24 in BANK65 (VCCO = 1.8V), MRCC pair (HPIOB_M)
 #
-# Replaces AU15P's Epson ECS 300 MHz DIFF_SSTL12 reference. The MMCM (named
-# `SiTime_300MHz` in build_all.tcl) takes the 200 MHz input and generates
-# 300 MHz on clk_out2 for the IODELAY refclk.
+# Replaces AU15P's Epson ECS 300 MHz DIFF_SSTL12 reference. The
+# input buffer feeds two PLLs (build_all.tcl): Clk_Wiz_125MHz for the CPU/AXI
+# clock and Clk_Wiz_300MHz for the IODELAY refclk.
 #
 # IOSTANDARD = LVDS is correct on the receiver side (it describes the FPGA's
 # input behavior, not the source's output technology). DIFF_TERM_ADV TERM_100
@@ -212,6 +212,12 @@ set_property -dict {PACKAGE_PIN U24 IOSTANDARD LVDS DIFF_TERM_ADV TERM_100} [get
 # ─────────────────────────────────────────────────────────────────────────────
 # Timing constraints
 # ─────────────────────────────────────────────────────────────────────────────
+
+# 200 MHz board clock, constrained on the package pin because the input buffer is
+# outside the clocking wizards. The 125 and 300 MHz PLL output clocks derive from it.
+# 50 ps input jitter, as entered in the wizards.
+create_clock -period 5.000 -name sys_clk_in_clk_p [get_ports sys_clk_in_clk_p]
+set_input_jitter sys_clk_in_clk_p 0.050
 
 # AD9361 rx_clk — DDR clock from chip. Maximum 122.88 MHz in 2R2T LVDS DDR.
 # Period 8.0 ns covers 125 MHz with margin.

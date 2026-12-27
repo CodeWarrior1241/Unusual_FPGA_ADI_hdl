@@ -593,6 +593,12 @@ module axi_ad9361_tb;
         $display("");
         $display("--- Reading Version Registers ---");
         axi_read(16'h0000, read_data);  // Common version
+        // FPGA info: the ad9361_no-os firmware identifies the platform from
+        // bits [31:24] (FPGA_TECHNOLOGY; UltraScale+ = 3)
+        axi_read(16'h001C, read_data);
+        if (read_data[31:24] !== 8'd3)
+            $fatal(1, "FPGA info register reads 0x%08X, expected technology 3", read_data);
+        $display("PASS: FPGA info register 0x%08X (technology %0d)", read_data, read_data[31:24]);
 
         // =====================================================================
         // Configuration sequence based on ADI's working fmcomms2 testbench:

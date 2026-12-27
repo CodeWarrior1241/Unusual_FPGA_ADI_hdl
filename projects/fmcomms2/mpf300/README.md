@@ -166,7 +166,7 @@ run_libero.sh SCRIPT:/abs/path/build_all.tcl LOGFILE:/abs/path/build_all.log
 | axau15 (Vivado) | mpf300 (Libero) |
 |---|---|
 | NEORV32 packaged Vivado IP | `hdl/neorv32_mpf300_top.vhd` wrapper (same generics; HDL+ cores cannot set VHDL booleans) |
-| MMCM 200 MHz -> 150 + 300 MHz | PF_CCC 50 MHz (H7) -> **125 MHz** fabric (SmartHLS adapters are built for CLOCK_PERIOD 8; NEORV32 `CLOCK_FREQUENCY` updated to match, so the software needs no changes) |
+| Two PLLs, 200 MHz -> 125 MHz and 200 MHz -> 300 MHz | PF_CCC 50 MHz (H7) -> **125 MHz** fabric (SmartHLS adapters are built for CLOCK_PERIOD 8; NEORV32 `CLOCK_FREQUENCY` updated to match, so the software needs no changes) |
 | SmartConnect 1x3 | `hdl/axi_1to3_decoder.sv` — PULP `axi_lite_xbar` (deps/axi v0.39.10 + deps/common_cells v1.39.0) behind the same flat ports and address map; the single-beat NEORV32 master is run as AXI4-Lite, DECERR from the xbar's error slave |
 | axi_bram_ctrl + blk_mem_gen | `hdl/axi_bram_32k.v` (LSRAM inference, project-local) |
 | axis_data_fifo (async, 256, TLAST) x2 | `hdl/axis_async_fifo.v` x2 — PULP `cdc_fifo_gray` (deps/common_cells) behind the same AXIS ports; same topology and reset gating |
